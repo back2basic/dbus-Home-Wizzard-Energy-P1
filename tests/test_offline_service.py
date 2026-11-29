@@ -11,6 +11,7 @@ import logging
 import os
 import pathlib
 import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -148,6 +149,17 @@ class OfflineServiceTests(unittest.TestCase):
         service = SERVICE_MODULE.DbusHomeWizardEnergyP1Service(paths())
         return service, FakeDbusService.instances[-1]
 
+    def make_v2_service(self, phases='1'):
+        token_file = tempfile.NamedTemporaryFile(mode='w', delete=False)
+        token_file.write('0123456789ABCDEF0123456789ABCDEF\n')
+        token_file.close()
+        self.addCleanup(pathlib.Path(token_file.name).unlink, missing_ok=True)
+        self.config['DEFAULT']['ApiVersion'] = '2'
+        self.config['DEFAULT']['Phases'] = phases
+        self.config['DEFAULT']['ApiTokenFile'] = token_file.name
+        service = SERVICE_MODULE.DbusHomeWizardEnergyP1Service(paths())
+        return service, FakeDbusService.instances[-1]
+
     def test_single_phase_update_only_writes_registered_paths(self):
         service, dbus = self.make_service()
 
@@ -209,6 +221,64 @@ class OfflineServiceTests(unittest.TestCase):
         self.config['DEFAULT']['Phases'] = '2'
 
         with self.assertRaisesRegex(ValueError, "Phases must be '1' or '3'"):
+            self.make_service()
+
+    def test_v2_request_uses_https_bearer_token_and_version_header(self):
+        service, _dbus = self.make_v2_service()
+        response = mock.Mock()
+        response.json.return_value = {
+            'unique_id': '4D455445522D4944',
+            'power_w': -20,
+            'power_l1_w': -20,
+            'energy_import_t1_kwh': 10,
+            'energy_import_t2_kwh': 20,
+            'energy_export_t1_kwh': 2,
+        }
+        with mock.patch.object(service._apiSession, 'get', return_value=response) as get:
+            data = service._getP1Data()
+
+        self.assertEqual(data['unique_id'], 'METER-ID')
+        self.assertEqual(data['total_power_import_kwh'], 30)
+        self.assertEqual(data['total_power_export_kwh'], 2)
+        get.assert_called_once()
+        args, kwargs = get.call_args
+        self.assertEqual(args[0], 'https://127.0.0.1/api/measurement')
+        self.assertEqual(
+            kwargs['headers'],
+            {
+                'Authorization': 'Bearer 0123456789ABCDEF0123456789ABCDEF',
+                'X-Api-Version': '2',
+            },
+        )
+        self.assertTrue(kwargs['verify'].endswith('homewizard-ca.pem'))
+
+    def test_v2_optional_measurements_update_without_missing_key_errors(self):
+        service, dbus = self.make_v2_service(phases='3')
+
+        meter_data = service._normalizeV2Data(
+            {
+                'unique_id': '4D455445522D4944',
+                'power_w': -8,
+                'energy_import_kwh': 10,
+                'energy_export_kwh': 2,
+            }
+        )
+        service._update(meter_data)
+
+        self.assertEqual(dbus['/Connected'], 1)
+        self.assertIsNone(dbus['/Ac/L1/Voltage'])
+
+    def test_v2_configuration_requires_a_token_file(self):
+        self.config['DEFAULT']['ApiVersion'] = '2'
+        self.config['DEFAULT']['ApiTokenFile'] = '/does/not/exist'
+
+        with self.assertRaisesRegex(ValueError, 'Cannot read HomeWizard API token file'):
+            self.make_service()
+
+    def test_unsupported_api_version_fails_at_startup(self):
+        self.config['DEFAULT']['ApiVersion'] = '3'
+
+        with self.assertRaisesRegex(ValueError, "ApiVersion must be '1' or '2'"):
             self.make_service()
 
     def test_slow_meter_request_runs_on_background_thread(self):
