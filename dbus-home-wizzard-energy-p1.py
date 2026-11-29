@@ -57,10 +57,17 @@ class DbusHomeWizzardEnergyP1Service:
         self._dbusservice.add_path('/Latency', None)
         self._dbusservice.add_path('/FirmwareVersion', 0.2)
         self._dbusservice.add_path('/HardwareVersion', 0)
-        self._dbusservice.add_path('/Connected', 1)
+        self._dbusservice.add_path('/Connected', 0)
         self._dbusservice.add_path('/Role', role)
         self._dbusservice.add_path('/Position', self._getP1Position()) # normaly only needed for pvinverter
-        self._dbusservice.add_path('/Serial', self._getP1Serial())
+        self._serialPending = True
+        try:
+            serial = self._getP1Serial()
+            self._serialPending = False
+        except Exception as e:
+            logging.warning('HomeWizard meter unavailable during startup; will retry: %s', e)
+            serial = 'unknown'
+        self._dbusservice.add_path('/Serial', serial)
         self._dbusservice.add_path('/UpdateIndex', 0)
         
         # add path values to dbus
@@ -147,12 +154,36 @@ class DbusHomeWizzardEnergyP1Service:
         logging.info("Last '/Ac/Power': %s" % (self._dbusservice['/Ac/Power']))
         logging.info("--- End: sign of life ---")
         return True
+
+    def _setUnavailable(self, error):
+        was_connected = self._dbusservice['/Connected'] == 1
+        data_paths = (
+            '/Ac/Power', '/Ac/Current', '/Ac/Voltage',
+            '/Ac/Energy/Forward', '/Ac/Energy/Reverse',
+            '/Ac/L1/Voltage', '/Ac/L2/Voltage', '/Ac/L3/Voltage',
+            '/Ac/L1/Current', '/Ac/L2/Current', '/Ac/L3/Current',
+            '/Ac/L1/Power', '/Ac/L2/Power', '/Ac/L3/Power',
+            '/Ac/L1/Energy/Forward', '/Ac/L1/Energy/Reverse',
+            '/Ac/L2/Energy/Forward', '/Ac/L2/Energy/Reverse',
+            '/Ac/L3/Energy/Forward', '/Ac/L3/Energy/Reverse',
+        )
+        for path in data_paths:
+            if path in self._paths:
+                self._dbusservice[path] = None
+        self._dbusservice['/Connected'] = 0
+        self._dbusservice['/UpdateIndex'] = (self._dbusservice['/UpdateIndex'] + 1) % 256
+        if was_connected:
+            logging.warning('HomeWizard meter connection lost; readings marked unavailable: %s', error)
  
     def _update(self):   
         try:
             #get data from Shelly 3em
             meter_data = self._getP1Data()
             config = self._getConfig()
+
+            if self._serialPending and meter_data.get('unique_id'):
+                self._dbusservice['/Serial'] = str(meter_data['unique_id'])
+                self._serialPending = False
 
             # No remapping possible!
             # try:
@@ -178,10 +209,12 @@ class DbusHomeWizzardEnergyP1Service:
                 self._dbusservice['/Ac/L1/Power'] = meter_data['active_power_l1_w']
                 # self._dbusservice['/Ac/L2/Power'] = meter_data['active_power_l1_w']
                 # self._dbusservice['/Ac/L3/Power'] = meter_data['active_power_l1_w']
-                self._dbusservice['/Ac/Energy/Forward'] = (meter_data['total_power_import_kwh']/1000)
-                self._dbusservice['/Ac/Energy/Reverse'] = (meter_data['total_power_export_kwh']/1000)
-                self._dbusservice['/Ac/L1/Energy/Forward'] = (meter_data['total_power_import_kwh']/1000)
-                self._dbusservice['/Ac/L1/Energy/Reverse'] = (meter_data['total_power_export_kwh']/1000) 
+                self._dbusservice['/Ac/Energy/Forward'] = meter_data['total_power_import_kwh']
+                self._dbusservice['/Ac/Energy/Reverse'] = meter_data['total_power_export_kwh']
+                if '/Ac/L1/Energy/Forward' in self._paths:
+                    self._dbusservice['/Ac/L1/Energy/Forward'] = meter_data['total_power_import_kwh']
+                if '/Ac/L1/Energy/Reverse' in self._paths:
+                    self._dbusservice['/Ac/L1/Energy/Reverse'] = meter_data['total_power_export_kwh']
             if phases == '3':
                 #send data to DBus for 3pahse system
                 self._dbusservice['/Ac/Power'] = meter_data['active_power_w']
@@ -194,8 +227,8 @@ class DbusHomeWizzardEnergyP1Service:
                 self._dbusservice['/Ac/L1/Power'] = meter_data['active_power_l1_w']
                 self._dbusservice['/Ac/L2/Power'] = meter_data['active_power_l2_w']
                 self._dbusservice['/Ac/L3/Power'] = meter_data['active_power_l3_w']
-                self._dbusservice['/Ac/Energy/Forward'] = (meter_data['total_power_import_kwh']/1000)
-                self._dbusservice['/Ac/Energy/Reverse'] = (meter_data['total_power_export_kwh']/1000)
+                self._dbusservice['/Ac/Energy/Forward'] = meter_data['total_power_import_kwh']
+                self._dbusservice['/Ac/Energy/Reverse'] = meter_data['total_power_export_kwh']
                 # self._dbusservice['/Ac/L1/Energy/Forward'] = (meter_data['emeters'][0]['total']/1000)
                 # self._dbusservice['/Ac/L2/Energy/Forward'] = (meter_data['emeters'][1]['total']/1000)
                 # self._dbusservice['/Ac/L3/Energy/Forward'] = (meter_data['emeters'][2]['total']/1000)
@@ -223,18 +256,12 @@ class DbusHomeWizzardEnergyP1Service:
             
             # increment UpdateIndex - to show that new data is available an wrap
             self._dbusservice['/UpdateIndex'] = (self._dbusservice['/UpdateIndex'] + 1 ) % 256
+            self._dbusservice['/Connected'] = 1
 
             #update lastupdate vars
             self._lastUpdate = time.time()
-        except (ValueError, requests.exceptions.ConnectionError, requests.exceptions.Timeout, ConnectionError) as e:
-            logging.critical('Error getting data from Shelly - check network or Shelly status. Setting power values to 0. Details: %s', e, exc_info=e)       
-            self._dbusservice['/Ac/L1/Power'] = 0                                       
-            self._dbusservice['/Ac/L2/Power'] = 0                                       
-            self._dbusservice['/Ac/L3/Power'] = 0
-            self._dbusservice['/Ac/Power'] = 0
-            self._dbusservice['/UpdateIndex'] = (self._dbusservice['/UpdateIndex'] + 1 ) % 256        
         except Exception as e:
-            logging.critical('Error at %s', '_update', exc_info=e)
+            self._setUnavailable(e)
         
         # return true, otherwise add_timeout will be removed from GObject - see docs http://library.isr.ist.utl.pt/docs/pygtk2reference/gobject-functions.html#function-gobject--timeout-add
         return True
@@ -278,35 +305,35 @@ def main():
         DBusGMainLoop(set_as_default=True)
         
         #formatting 
-        _kwh = lambda p, v: (str(round(v, 2)) + ' kWh')
-        _a = lambda p, v: (str(round(v, 1)) + ' A')
-        _w = lambda p, v: (str(round(v, 1)) + ' W')
-        _v = lambda p, v: (str(round(v, 1)) + ' V')   
+        _kwh = lambda p, v: ('N/A' if v is None else str(round(v, 2)) + ' kWh')
+        _a = lambda p, v: ('N/A' if v is None else str(round(v, 1)) + ' A')
+        _w = lambda p, v: ('N/A' if v is None else str(round(v, 1)) + ' W')
+        _v = lambda p, v: ('N/A' if v is None else str(round(v, 1)) + ' V')
         
         #start our main-service
         
         pvac_output = DbusHomeWizzardEnergyP1Service(
             paths={
-                '/Ac/Energy/Forward': {'initial': 0, 'textformat': _kwh}, # energy bought from the grid
-                '/Ac/Energy/Reverse': {'initial': 0, 'textformat': _kwh}, # energy sold to the grid
-                '/Ac/Power': {'initial': 0, 'textformat': _w},
+                '/Ac/Energy/Forward': {'initial': None, 'textformat': _kwh}, # energy bought from the grid
+                '/Ac/Energy/Reverse': {'initial': None, 'textformat': _kwh}, # energy sold to the grid
+                '/Ac/Power': {'initial': None, 'textformat': _w},
                 
-                '/Ac/Current': {'initial': 0, 'textformat': _a},
-                '/Ac/Voltage': {'initial': 0, 'textformat': _v},
+                '/Ac/Current': {'initial': None, 'textformat': _a},
+                '/Ac/Voltage': {'initial': None, 'textformat': _v},
                 
-                '/Ac/L1/Voltage': {'initial': 0, 'textformat': _v},
-                '/Ac/L2/Voltage': {'initial': 0, 'textformat': _v},
-                '/Ac/L3/Voltage': {'initial': 0, 'textformat': _v},
-                '/Ac/L1/Current': {'initial': 0, 'textformat': _a},
-                '/Ac/L2/Current': {'initial': 0, 'textformat': _a},
-                '/Ac/L3/Current': {'initial': 0, 'textformat': _a},
-                '/Ac/L1/Power': {'initial': 0, 'textformat': _w},
-                '/Ac/L2/Power': {'initial': 0, 'textformat': _w},
-                '/Ac/L3/Power': {'initial': 0, 'textformat': _w},
-                # '/Ac/L1/Energy/Forward': {'initial': 0, 'textformat': _kwh},
+                '/Ac/L1/Voltage': {'initial': None, 'textformat': _v},
+                '/Ac/L2/Voltage': {'initial': None, 'textformat': _v},
+                '/Ac/L3/Voltage': {'initial': None, 'textformat': _v},
+                '/Ac/L1/Current': {'initial': None, 'textformat': _a},
+                '/Ac/L2/Current': {'initial': None, 'textformat': _a},
+                '/Ac/L3/Current': {'initial': None, 'textformat': _a},
+                '/Ac/L1/Power': {'initial': None, 'textformat': _w},
+                '/Ac/L2/Power': {'initial': None, 'textformat': _w},
+                '/Ac/L3/Power': {'initial': None, 'textformat': _w},
+                '/Ac/L1/Energy/Forward': {'initial': None, 'textformat': _kwh},
                 # '/Ac/L2/Energy/Forward': {'initial': 0, 'textformat': _kwh},
                 # '/Ac/L3/Energy/Forward': {'initial': 0, 'textformat': _kwh},
-                # '/Ac/L1/Energy/Reverse': {'initial': 0, 'textformat': _kwh},
+                '/Ac/L1/Energy/Reverse': {'initial': None, 'textformat': _kwh},
                 # '/Ac/L2/Energy/Reverse': {'initial': 0, 'textformat': _kwh},
                 # '/Ac/L3/Energy/Reverse': {'initial': 0, 'textformat': _kwh},
                 })
