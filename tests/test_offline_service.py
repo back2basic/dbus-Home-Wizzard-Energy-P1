@@ -11,6 +11,7 @@ import logging
 import os
 import pathlib
 import sys
+import threading
 import types
 import unittest
 from unittest import mock
@@ -45,6 +46,10 @@ class FakeGLib:
     @staticmethod
     def timeout_add(*args, **kwargs):
         return 1
+
+    @staticmethod
+    def idle_add(callback, *args):
+        return callback(*args)
 
 
 def load_service_module():
@@ -130,30 +135,23 @@ class OfflineServiceTests(unittest.TestCase):
         self.config = make_config()
         self.meter_data = sample_data()
         self.config_patch = mock.patch.object(
-            SERVICE_MODULE.DbusHomeWizzardEnergyP1Service,
+            SERVICE_MODULE.DbusHomeWizardEnergyP1Service,
             "_getConfig",
             return_value=self.config,
         )
-        self.data_patch = mock.patch.object(
-            SERVICE_MODULE.DbusHomeWizzardEnergyP1Service,
-            "_getP1Data",
-            return_value=self.meter_data,
-        )
-        self.config_patch.start()
-        self.data_patch.start()
+        self.get_config_mock = self.config_patch.start()
         self.addCleanup(self.config_patch.stop)
-        self.addCleanup(self.data_patch.stop)
         self.addCleanup(logging.disable, logging.NOTSET)
         logging.disable(logging.CRITICAL)
 
     def make_service(self):
-        service = SERVICE_MODULE.DbusHomeWizzardEnergyP1Service(paths())
+        service = SERVICE_MODULE.DbusHomeWizardEnergyP1Service(paths())
         return service, FakeDbusService.instances[-1]
 
     def test_single_phase_update_only_writes_registered_paths(self):
         service, dbus = self.make_service()
 
-        service._update()
+        service._update(self.meter_data)
 
         self.assertGreater(service._lastUpdate, 0)
         self.assertEqual(dbus["/Ac/Power"], self.meter_data["active_power_w"])
@@ -162,7 +160,7 @@ class OfflineServiceTests(unittest.TestCase):
     def test_energy_totals_remain_in_kwh(self):
         service, dbus = self.make_service()
 
-        service._update()
+        service._update(self.meter_data)
 
         self.assertEqual(
             dbus["/Ac/Energy/Forward"], self.meter_data["total_power_import_kwh"]
@@ -173,14 +171,10 @@ class OfflineServiceTests(unittest.TestCase):
 
     def test_meter_disconnect_marks_readings_unavailable(self):
         service, dbus = self.make_service()
-        with mock.patch.object(
-            service,
-            "_getP1Data",
-            side_effect=SERVICE_MODULE.requests.exceptions.ConnectionError(
-                "simulated offline meter"
-            ),
-        ):
-            service._update()
+        service._update(self.meter_data)
+        service._setUnavailable(
+            SERVICE_MODULE.requests.exceptions.ConnectionError("simulated offline meter")
+        )
 
         self.assertIsNone(dbus["/Ac/Power"])
         self.assertIsNone(dbus["/Ac/L1/Power"])
@@ -188,20 +182,61 @@ class OfflineServiceTests(unittest.TestCase):
 
     def test_service_can_start_while_meter_is_unavailable(self):
         with mock.patch.object(
-            SERVICE_MODULE.DbusHomeWizzardEnergyP1Service,
+            SERVICE_MODULE.DbusHomeWizardEnergyP1Service,
             "_getP1Data",
             side_effect=SERVICE_MODULE.requests.exceptions.ConnectionError(
                 "simulated offline meter"
             ),
-        ):
-            service = SERVICE_MODULE.DbusHomeWizzardEnergyP1Service(paths())
+        ) as get_data:
+            service = SERVICE_MODULE.DbusHomeWizardEnergyP1Service(paths())
+            get_data.assert_not_called()
 
         self.assertIsNotNone(service)
         dbus = FakeDbusService.instances[-1]
         self.assertEqual(dbus["/Serial"], "unknown")
-        service._update()
+        service._update(self.meter_data)
         self.assertEqual(dbus["/Serial"], self.meter_data["unique_id"])
         self.assertEqual(dbus["/Connected"], 1)
+
+    def test_config_is_read_once_and_cached_for_updates(self):
+        service, _dbus = self.make_service()
+
+        service._update(self.meter_data)
+
+        self.assertEqual(self.get_config_mock.call_count, 1)
+
+    def test_invalid_phase_configuration_fails_at_startup(self):
+        self.config['DEFAULT']['Phases'] = '2'
+
+        with self.assertRaisesRegex(ValueError, "Phases must be '1' or '3'"):
+            self.make_service()
+
+    def test_slow_meter_request_runs_on_background_thread(self):
+        service, dbus = self.make_service()
+        request_started = threading.Event()
+        release_request = threading.Event()
+
+        def slow_request():
+            request_started.set()
+            release_request.wait(1)
+            return self.meter_data
+
+        idle_calls = []
+        service._getP1Data = slow_request
+        with mock.patch.object(
+            SERVICE_MODULE.gobject,
+            "idle_add",
+            side_effect=lambda callback, *args: idle_calls.append((callback, args)),
+        ):
+            service.start_polling()
+            self.assertTrue(request_started.wait(1))
+            # The test thread can still read DBus while the meter request is blocked.
+            self.assertEqual(dbus["/Connected"], 0)
+            release_request.set()
+            service._stopPolling.set()
+            service._pollThread.join(1)
+
+        self.assertTrue(idle_calls)
 
 
 if __name__ == "__main__":
