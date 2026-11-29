@@ -6,10 +6,13 @@ import logging
 import os
 import sys
 import platform
+import ssl
 import threading
 import time
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3 import PoolManager
 
 if sys.version_info.major == 2:
     import gobject
@@ -21,10 +24,57 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), '/opt/victronenergy/d
 from vedbus import VeDbusService
 
 
+class HomeWizardTLSAdapter(HTTPAdapter):
+    """Verify HomeWizard's local CA, with optional device hostname validation."""
+
+    def __init__(self, ca_file, tls_hostname=None):
+        self._ssl_context = ssl.create_default_context(cafile=ca_file)
+        self._tls_hostname = tls_hostname or False
+        if not tls_hostname:
+            # HomeWizard's local certificates use a device name, not the IP URL host.
+            self._ssl_context.check_hostname = False
+        super().__init__()
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs['ssl_context'] = self._ssl_context
+        pool_kwargs['assert_hostname'] = self._tls_hostname
+        if self._tls_hostname:
+            pool_kwargs['server_hostname'] = self._tls_hostname
+        self.poolmanager = PoolManager(
+            num_pools=connections,
+            maxsize=maxsize,
+            block=block,
+            **pool_kwargs
+        )
+
+
 class DbusHomeWizardEnergyP1Service:
     def __init__(self, paths, productname='HomeWizard Energy P1', connection='HomeWizard Energy P1 HTTP JSON service'):
         config = self._getConfig()
         self._config = config
+        self._apiVersion = config.get('DEFAULT', 'ApiVersion', fallback='1').strip()
+        if self._apiVersion not in ('1', '2'):
+            raise ValueError("ApiVersion must be '1' or '2', got %r" % self._apiVersion)
+
+        self._apiToken = None
+        self._apiSession = None
+        if self._apiVersion == '2':
+            token_file = config.get('DEFAULT', 'ApiTokenFile', fallback='api-token.txt')
+            if not os.path.isabs(token_file):
+                token_file = os.path.join(os.path.dirname(os.path.realpath(__file__)), token_file)
+            try:
+                with open(token_file, 'r') as token_stream:
+                    self._apiToken = token_stream.read().strip()
+            except OSError as error:
+                raise ValueError('Cannot read HomeWizard API token file %s: %s' % (token_file, error))
+            if not self._apiToken:
+                raise ValueError('HomeWizard API v2 requires a token in %s' % token_file)
+
+            ca_file = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'homewizard-ca.pem')
+            tls_hostname = config.get('DEFAULT', 'ApiTlsHostname', fallback='').strip() or None
+            self._apiSession = requests.Session()
+            self._apiSession.mount('https://', HomeWizardTLSAdapter(ca_file, tls_hostname))
+
         deviceinstance = int(config['DEFAULT']['DeviceInstance'])
         customname = config['DEFAULT']['CustomName']
         role = config['DEFAULT']['Role']
@@ -109,27 +159,97 @@ class DbusHomeWizardEnergyP1Service:
         accessType = self._config['DEFAULT']['AccessType']
         
         if accessType == 'OnPremise': 
-            URL = "http://%s/api/v1/data" % (self._config['ONPREMISE']['Host'])
-            # URL = URL.replace(":@", "")
+            host = self._config['ONPREMISE']['Host']
+            if self._apiVersion == '2':
+                URL = 'https://%s/api/measurement' % host
+            else:
+                URL = 'http://%s/api/v1/data' % host
         else:
             raise ValueError("AccessType %s is not supported" % accessType)
         
         return URL
+
+    @staticmethod
+    def _v2EnergyTotal(meter_data, direction):
+        total = meter_data.get('energy_%s_kwh' % direction)
+        if total is not None:
+            return total
+
+        tariffs = [meter_data.get('energy_%s_t%d_kwh' % (direction, tariff)) for tariff in range(1, 5)]
+        if not any(value is not None for value in tariffs):
+            return None
+        return sum(value for value in tariffs if value is not None)
+
+    def _normalizeV2Data(self, meter_data):
+        """Map v2 measurement names to the fields used by the existing D-Bus updater."""
+        phases = self._config['DEFAULT']['Phases']
+        unique_id = meter_data.get('unique_id')
+        if unique_id:
+            try:
+                unique_id = bytes.fromhex(unique_id).decode('utf-8')
+            except (TypeError, ValueError, UnicodeDecodeError):
+                pass
+
+        normalized = {
+            'unique_id': unique_id,
+            'active_power_w': meter_data.get('power_w'),
+            'active_voltage_l1_v': meter_data.get('voltage_l1_v'),
+            'active_voltage_l2_v': meter_data.get('voltage_l2_v'),
+            'active_voltage_l3_v': meter_data.get('voltage_l3_v'),
+            'active_current_l1_a': meter_data.get('current_l1_a'),
+            'active_current_l2_a': meter_data.get('current_l2_a'),
+            'active_current_l3_a': meter_data.get('current_l3_a'),
+            'active_power_l1_w': meter_data.get('power_l1_w'),
+            'active_power_l2_w': meter_data.get('power_l2_w'),
+            'active_power_l3_w': meter_data.get('power_l3_w'),
+            'total_power_import_kwh': self._v2EnergyTotal(meter_data, 'import'),
+            'total_power_export_kwh': self._v2EnergyTotal(meter_data, 'export'),
+        }
+        if phases == '1':
+            normalized['active_voltage_l1_v'] = (
+                normalized['active_voltage_l1_v']
+                if normalized['active_voltage_l1_v'] is not None
+                else meter_data.get('voltage_v')
+            )
+            normalized['active_current_l1_a'] = (
+                normalized['active_current_l1_a']
+                if normalized['active_current_l1_a'] is not None
+                else meter_data.get('current_a')
+            )
+            normalized['active_power_l1_w'] = (
+                normalized['active_power_l1_w']
+                if normalized['active_power_l1_w'] is not None
+                else meter_data.get('power_w')
+            )
+        return normalized
   
   
     def _getP1Data(self):
         URL = self._getP1StatusUrl()
-        meter_r = requests.get(url = URL, timeout=5)
+        if self._apiVersion == '2':
+            meter_r = self._apiSession.get(
+                URL,
+                headers={
+                    'Authorization': 'Bearer %s' % self._apiToken,
+                    'X-Api-Version': '2',
+                },
+                verify=os.path.join(os.path.dirname(os.path.realpath(__file__)), 'homewizard-ca.pem'),
+                timeout=5,
+            )
+        else:
+            meter_r = requests.get(url=URL, timeout=5)
         
         # check for response
-        if not meter_r:
-            raise ConnectionError("No response from HomeWizard Energy - %s" % (URL))
+        meter_r.raise_for_status()
         
-        meter_data = meter_r.json()     
+        meter_data = meter_r.json()
         
         # check for Json
         if not meter_data:
             raise ValueError("Converting response to JSON failed")
+
+        if self._apiVersion == '2':
+            meter_data = self._normalizeV2Data(meter_data)
         
         return meter_data
   

@@ -4,7 +4,7 @@ An unofficial integration that publishes HomeWizard Energy P1 meter readings to 
 
 ## How it works
 
-The service reads the meter's local REST endpoint, `http://<meter-host>/api/v1/data`, and publishes the readings as a Victron grid meter or PV inverter service. HTTP polling runs in a background thread so a slow meter response does not block the Venus OS GLib/DBus event loop.
+The service reads measurements from the HomeWizard local API and publishes them as a Victron grid meter or PV inverter service. HTTP polling runs in a background thread so a slow meter response does not block the Venus OS GLib/DBus event loop.
 
 Configure the installation as one phase or three phase in `config.ini`. The meter's cumulative import/export values are already in kWh and are published in those units.
 
@@ -12,7 +12,7 @@ Configure the installation as one phase or three phase in `config.ini`. The mete
 
 - A Victron GX device running Venus OS.
 - A HomeWizard Energy P1 meter reachable from the GX device over the local network.
-- The meter's local API enabled and returning data at `/api/v1/data`.
+- A local network connection between the GX device and meter.
 
 ## Install
 
@@ -40,6 +40,9 @@ The installer registers the service under `/service` and arranges for it to be i
 | Setting | Purpose |
 | --- | --- |
 | `AccessType` | Keep `OnPremise` for the local meter API. |
+| `ApiVersion` | `1` for legacy HTTP or `2` for HTTPS with a bearer token. The current default is `1`. |
+| `ApiTokenFile` | Path to the v2 token file, relative to this directory unless absolute. |
+| `ApiTlsHostname` | Optional TLS hostname such as `appliance/p1dongle/<serial>` for certificate hostname validation. |
 | `Host` | IP address or hostname of the HomeWizard meter. |
 | `DeviceInstance` | Venus OS D-Bus instance number; keep it unique. |
 | `Role` | `grid` or `pvinverter` (lowercase). |
@@ -50,6 +53,29 @@ The installer registers the service under `/service` and arranges for it to be i
 | `LogLevel` | Python logging level such as `ERROR`, `WARNING`, or `INFO`. |
 
 The service marks readings unavailable when the meter cannot be reached and retries in the background. If the meter is offline during startup, the D-Bus service still starts and fills in the meter serial number after the connection returns.
+
+## HomeWizard API v2
+
+The P1 Meter supports API v2 on compatible firmware. V2 uses HTTPS, a bearer token, and `/api/measurement`; its measurement field names differ from v1 and some fields may be omitted. The service maps v2 values into the same D-Bus readings and calculates total import/export from tariff readings when the API omits a total.
+
+V1 remains the default so existing installations continue to work. To switch an installation to v2:
+
+1. In the HomeWizard app, check that the meter firmware supports API v2.
+2. From a trusted local network, request a token as described in the [HomeWizard authorization guide](https://api-documentation.homewizard.com/docs/v2/authorization). The device initially returns `user:creation-not-enabled`; press the P1 Meter's button once, then repeat the request within 30 seconds.
+
+   ```sh
+   curl --insecure -X POST "https://<meter-host>/api/user" \
+     -H "Content-Type: application/json" \
+     -H "X-Api-Version: 2" \
+     -d '{"name":"local/victron-venus"}'
+   ```
+
+   The first response is expected to be `user:creation-not-enabled`. After pressing the button, repeat the request and save the returned token in `api-token.txt` in the installation directory. Set its permissions to `600`; that filename is ignored by Git.
+3. Set `ApiVersion = 2` in `config.ini` and restart the service. The service validates the HTTPS certificate against the included HomeWizard CA certificate. If you set `ApiTlsHostname`, it also validates the device hostname.
+
+For stronger hostname validation, get the device serial from the authenticated `/api` endpoint and set `ApiTlsHostname` to `appliance/p1dongle/<serial>`, as described in HomeWizard's [TLS documentation](https://api-documentation.homewizard.com/docs/v2/authorization#ssl-certificate-validation-https).
+
+The included CA certificate comes from HomeWizard's [official Python library](https://github.com/homewizard/python-homewizard-energy/blob/main/homewizard_energy/v2/cacert.py). The v2 token is not included in this repository. Do not commit the token file or copy the token into a tracked configuration file.
 
 ## Service commands
 

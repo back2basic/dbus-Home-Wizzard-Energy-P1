@@ -127,3 +127,6 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# HomeWizard API v2 credential (never commit device tokens)
+api-token.txt
